@@ -11,15 +11,20 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/otel"
 )
 
 var (
 	ErrDuplicateEvent = errors.New("duplicate or stale event")
 	ErrPoisonPill     = errors.New("poison pill: unrecoverable message format")
 )
+
+// Postgres SQLSTATE for unique_violation.
+const pgUniqueViolation = "23505"
 
 type Consumer struct {
 	reader    *kafka.Reader
@@ -47,7 +52,7 @@ func (c *Consumer) Start(ctx context.Context) {
 	groupId := c.reader.Config().GroupID
 	slog.Info("payment consumer starting", "topic", topic, "group", groupId)
 
-	// our background concurrent tricker for consumer lag metric
+	// background ticker for the consumer lag metric
 	go func() {
 
 		ticker := time.NewTicker(5 * time.Second)
@@ -66,7 +71,7 @@ func (c *Consumer) Start(ctx context.Context) {
 	}()
 
 	for {
-		// 1. Fetch message wihout committing offset
+		// 1. Fetch message without committing offset
 		msg, err := c.reader.FetchMessage(ctx)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
@@ -94,15 +99,14 @@ func (c *Consumer) Start(ctx context.Context) {
 		for attempt := 1; attempt <= maxRetries; attempt++ {
 			processErr = c.Read(ctx, msg)
 
-			// 1st place: Break out of retry loop on nil OR duplicate event
+			// Break out of the retry loop on success, duplicate or poison pill
 			if processErr == nil || errors.Is(processErr, ErrDuplicateEvent) || errors.Is(processErr, ErrPoisonPill) {
-				slog.Info("Found", "error:", processErr)
 				break
 			}
 
 			telemetry.EventsProcessedTotal.WithLabelValues(topic, eventType, "retry").Inc()
 
-			slog.Warn("retrying notification message processing",
+			slog.Warn("retrying payment message processing",
 				"attempt", attempt,
 				"max_retries", maxRetries,
 				"topic", msg.Topic,
@@ -122,10 +126,11 @@ func (c *Consumer) Start(ctx context.Context) {
 		duration := time.Since(start).Seconds()
 		telemetry.EventProcessingDuration.WithLabelValues(topic).Observe(duration)
 
-		// 2nd place: Only route to DLQ if it's a real error (NOT ErrDuplicateEvent)
+		// Only route to DLQ if it's a real error (NOT ErrDuplicateEvent)
 		switch {
 		case errors.Is(processErr, ErrPoisonPill):
-			// Already routed to DLQ inside Read(); just record the "dlq" status metric
+			// Read() has already written the message to the DLQ (every ErrPoisonPill
+			// return path routes first); just record the "dlq" status metric.
 			telemetry.EventsProcessedTotal.WithLabelValues(topic, eventType, "dlq").Inc()
 
 		case processErr != nil && !errors.Is(processErr, ErrDuplicateEvent):
@@ -161,7 +166,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 	err := json.Unmarshal(msg.Value, &envelope)
 	if err != nil {
 		c.routeToDlq(ctx, msg, fmt.Sprintf("failed to unmarshal envelope:%v", err))
-		return nil
+		return ErrPoisonPill
 	}
 
 	tx, err := c.Pool.Begin(ctx)
@@ -176,18 +181,18 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 
 	qtx := c.Queries.WithTx(tx)
 
-	// this is where we do idempotency check
+	// idempotency check, per EVENT
 	if envelope.EventID == "" {
 		slog.Warn("Event missing eventId, cannot guarantee idempotency", "offset", msg.Offset)
 	} else {
 		rowsAffected, err := qtx.InsertProcessedEvent(ctx, envelope.EventID)
 		if err != nil {
-			slog.Error("Failed top insert processed event", "Error:", err)
+			slog.Error("Failed to insert processed event", "error", err)
 			return err
 		}
 
 		if rowsAffected == 0 {
-			// because we have added on conflict do nothing with execrows, we get back rowsAffected and can just actively check
+			// ON CONFLICT DO NOTHING with ExecRows: rowsAffected == 0 means already processed
 			slog.Info("idempotency check: event already processed, skipping", "event_id", envelope.EventID)
 			return ErrDuplicateEvent
 		}
@@ -199,7 +204,40 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 		var event InventoryReservedEvent
 		if err := json.Unmarshal(envelope.Payload, &event); err != nil {
 			slog.Error("failed to unmarshal event InventoryReserved", "error", err)
+			// Deterministic failure: retrying cannot help. Route to the DLQ here so the
+			// message is quarantined, not silently dropped.
+			c.routeToDlq(ctx, msg, fmt.Sprintf("failed to unmarshal InventoryReserved payload: %v", err))
+			return ErrPoisonPill
+		}
+
+		var tp string
+		for _, h := range msg.Headers {
+			if h.Key == "traceparent" {
+				tp = string(h.Value)
+				break
+			}
+		}
+		ctx = telemetry.ContextFromTraceparent(ctx, tp)
+		ctx, span := otel.Tracer("kafka-consumer").Start(ctx, "kafka.consume "+envelope.EventType)
+		defer span.End()
+
+		// idempotency check, per ORDER: a stale or replayed InventoryReserved can carry a
+		// brand-new event_id, so the event-level check above is not enough to prevent a
+		// second charge. One payment per order.
+		existing, err := qtx.GetPaymentsByOrderID(ctx, event.OrderId)
+		if err != nil {
+			slog.Error("failed to check existing payments for order", "order_id", event.OrderId, "error", err)
 			return err
+		}
+		if len(existing) > 0 {
+			slog.Warn("payment already exists for order, skipping duplicate charge",
+				"order_id", event.OrderId, "event_id", envelope.EventID)
+			// commit so this event_id is recorded as processed, then report a duplicate
+			if err := tx.Commit(ctx); err != nil {
+				slog.Error("Failed to commit duplicate-payment skip", "error", err)
+				return err
+			}
+			return ErrDuplicateEvent
 		}
 
 		var totalAmount float64
@@ -210,7 +248,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 
 		totalAmountNumeric, err := toNumeric(totalAmount)
 		if err != nil {
-			slog.Error("Faile to convert unit price", "error", err)
+			slog.Error("Failed to convert total amount", "error", err)
 			return err
 		}
 
@@ -222,6 +260,14 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 		})
 
 		if err != nil {
+			// Race between two concurrent events for the same order: the UNIQUE(order_id)
+			// constraint is the final guard against a double charge.
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == pgUniqueViolation {
+				slog.Warn("payment for order already exists (unique constraint), skipping",
+					"order_id", event.OrderId, "event_id", envelope.EventID)
+				return ErrDuplicateEvent
+			}
 			slog.Error("failed to create payment", "error", err)
 			return err
 		}
@@ -247,20 +293,22 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 
 			payloadBytes, err := json.Marshal(paymentRejectedEvent)
 			if err != nil {
-				slog.Error("failed to marshall paymentFailedEvent")
+				slog.Error("failed to marshal PaymentFailedEvent", "error", err)
+				return err
 			}
 
 			if _, err := qtx.InsertOutboxEvent(ctx, store.InsertOutboxEventParams{
 				AggregateKey: strconv.Itoa(int(paymentRejectedEvent.OrderId)),
 				EventType:    "PaymentFailed",
 				Payload:      payloadBytes,
+				Traceparent:  telemetry.ExtractTraceparent(ctx),
 			}); err != nil {
-				slog.Error("Failed to insert payment Failed outbox event", "error: ", err)
+				slog.Error("Failed to insert payment failed outbox event", "error", err)
 				return err
 			}
 
 			if err := tx.Commit(ctx); err != nil {
-				slog.Error("Failed to commit payment failed transaction", "Error:", err)
+				slog.Error("Failed to commit payment failed transaction", "error", err)
 				return err
 			}
 
@@ -286,20 +334,22 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 
 		payloadBytes, err := json.Marshal(paymentSucceededEvent)
 		if err != nil {
-			slog.Error("failed to marshall paymentFailedEvent")
+			slog.Error("failed to marshal PaymentSucceededEvent", "error", err)
+			return err
 		}
 
 		if _, err := qtx.InsertOutboxEvent(ctx, store.InsertOutboxEventParams{
 			AggregateKey: strconv.Itoa(int(paymentSucceededEvent.OrderId)),
 			EventType:    "PaymentSucceeded",
 			Payload:      payloadBytes,
+			Traceparent:  telemetry.ExtractTraceparent(ctx),
 		}); err != nil {
-			slog.Error("Failed to insert payment succeeded outbox event", "error: ", err)
+			slog.Error("Failed to insert payment succeeded outbox event", "error", err)
 			return err
 		}
 
 		if err := tx.Commit(ctx); err != nil {
-			slog.Error("Failed to commit payment succeeded transaction", "Error:", err)
+			slog.Error("Failed to commit payment succeeded transaction", "error", err)
 			return err
 		}
 

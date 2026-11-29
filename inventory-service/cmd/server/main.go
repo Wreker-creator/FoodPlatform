@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	kafkago "github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/contrib/instrumentation/github.com/gin-gonic/gin/otelgin"
 )
 
 func main() {
@@ -48,8 +50,18 @@ func main() {
 		Addr: kafkago.TCP("kafka:9094"),
 		// this is the shared topic where all broken messages are going to be read from
 		Topic: "dead-letter-events",
-		// in case of multiple paritions, leastBytes ensures messages are distributed evenly based on payload size
+		// in case of multiple partitions, leastBytes ensures messages are distributed evenly based on payload size
 		Balancer: &kafkago.LeastBytes{},
+
+		// DLQ safety: only report success once the broker has confirmed the write.
+		RequiredAcks: kafkago.RequireAll,
+		Async:        false,
+
+		// Default batching waits up to 1s per message, which slows the consumer on every poison pill.
+		BatchTimeout: 10 * time.Millisecond,
+
+		// Fail fast so the consumer's CRITICAL log fires instead of blocking.
+		MaxAttempts: 3,
 	}
 
 	defer func() {
@@ -64,13 +76,28 @@ func main() {
 	consumer := kafka.NewConsumer("kafka:9094", "order-events", "inventory-service-group", queries, pool, dlqWriter)
 	publisher := kafka.NewPublisher(queries, "inventory-events", "kafka:9094", pool)
 
-	go consumer.Start(ctx)
-	go publisher.Start(ctx)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	// wait for the consumers/publisher to finish
+	go func() {
+		defer wg.Done()
+		consumer.Start(ctx)
+	}()
+
+	go func() {
+		defer wg.Done()
+		publisher.Start(ctx)
+	}()
+
+	shutdownTracer := telemetry.InitTracer(ctx, "inventory-service") // change per service
+	defer shutdownTracer(context.Background())
 
 	router := gin.New()
 	router.Use(gin.Recovery())
 	router.Use(telemetry.PromMiddleware())
 	router.GET("/metrics", gin.WrapH(promhttp.Handler()))
+
+	router.Use(otelgin.Middleware("inventory-service"))
 
 	// public api endpoints
 	router.POST("/inventory", inventoryHandler.CreateInventory)
@@ -97,6 +124,7 @@ func main() {
 		slog.Error("Server forced to shutdown", "error:", err)
 	}
 
+	wg.Wait()
 	slog.Info("all background workers and HTTP server stopped cleanly")
 
 	// router.Run(":8081")

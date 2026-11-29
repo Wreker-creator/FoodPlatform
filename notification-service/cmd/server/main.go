@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	kafkago "github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/contrib/instrumentation/github.com/gin-gonic/gin/otelgin"
 )
 
 func main() {
@@ -57,8 +58,18 @@ func main() {
 		Addr: kafkago.TCP("kafka:9094"),
 		// this is the shared topic where all broken messages are going to be read from
 		Topic: "dead-letter-events",
-		// in case of multiple paritions, leastBytes ensures messages are distributed evenly based on payload size
+		// in case of multiple partitions, leastBytes ensures messages are distributed evenly based on payload size
 		Balancer: &kafkago.LeastBytes{},
+
+		// DLQ safety: only report success once the broker has confirmed the write.
+		RequiredAcks: kafkago.RequireAll,
+		Async:        false,
+
+		// Default batching waits up to 1s per message, which slows the consumer on every poison pill.
+		BatchTimeout: 10 * time.Millisecond,
+
+		// Fail fast so the consumer's CRITICAL log fires instead of blocking.
+		MaxAttempts: 3,
 	}
 
 	defer func() {
@@ -73,9 +84,13 @@ func main() {
 	consumer := kafka.NewConsumer("kafka:9094", "order-events", "notification-order-group", queries, dlqWriter, pool)
 	go consumer.Start(ctx)
 
+	shutdownTracer := telemetry.InitTracer(ctx, "notification-service") // change per service
+	defer shutdownTracer(context.Background())
+
 	router := gin.New()
 	router.Use(gin.Recovery())
 	router.Use(telemetry.PromMiddleware())
+	router.Use(otelgin.Middleware("notification-service"))
 
 	router.GET("/metrics", gin.WrapH(promhttp.Handler()))
 	router.GET("/notifications/:id", notificationsHandler.GetNotificationsById)

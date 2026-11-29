@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/otel"
 )
 
 // --- NEW: Sentinel error for metrics tracking and retry avoidance ---
@@ -160,8 +161,19 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 	err := json.Unmarshal(msg.Value, &envelope)
 	if err != nil {
 		c.routeToDlq(ctx, msg, fmt.Sprintf("Failed to unmarshal envelope:%v", err))
-		return nil // CRITICAL: RETURN NIL TO COMMIT OFFSET and move past the bad message
+		return ErrPoisonPill // CRITICAL: RETURN NIL TO COMMIT OFFSET and move past the bad message
 	}
+
+	var tp string
+	for _, h := range msg.Headers {
+		if h.Key == "traceparent" {
+			tp = string(h.Value)
+			break
+		}
+	}
+	ctx = telemetry.ContextFromTraceparent(ctx, tp)
+	ctx, span := otel.Tracer("kafka-consumer").Start(ctx, "kafka.consume "+envelope.EventType)
+	defer span.End()
 
 	tx, err := c.Pool.Begin(ctx)
 	if err != nil {
@@ -261,6 +273,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 			AggregateKey: strconv.Itoa(int(cancelledEvent.OrderId)),
 			EventType:    "OrderCancelled",
 			Payload:      payloadBytes,
+			Traceparent:  telemetry.ExtractTraceparent(ctx),
 		})
 
 		if err != nil {
@@ -321,6 +334,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 			AggregateKey: strconv.Itoa(int(orderConfirmedEvent.OrderId)),
 			EventType:    "OrderConfirmed",
 			Payload:      payloadBytes,
+			Traceparent:  telemetry.ExtractTraceparent(ctx),
 		})
 
 		if err != nil {
@@ -391,6 +405,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 			AggregateKey: strconv.Itoa(int(cancelledEvent.OrderId)),
 			EventType:    "OrderCancelled",
 			Payload:      payloadBytes,
+			Traceparent:  telemetry.ExtractTraceparent(ctx),
 		})
 
 		if err != nil {

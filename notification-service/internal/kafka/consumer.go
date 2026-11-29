@@ -12,6 +12,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/otel"
 )
 
 var (
@@ -154,13 +155,23 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 
 	if err := json.Unmarshal(msg.Value, &envelope); err != nil {
 		c.routeToDlq(ctx, msg, fmt.Sprintf("Failed to unmarshal event envelope: %v", err))
-		// --- FIXED: Return ErrPoisonPill instead of nil so metrics don't count this as "ok" ---
 		return ErrPoisonPill
 	}
 
 	if envelope.EventType != "OrderConfirmed" && envelope.EventType != "OrderCancelled" {
 		return nil
 	}
+
+	var tp string
+	for _, h := range msg.Headers {
+		if h.Key == "traceparent" {
+			tp = string(h.Value)
+			break
+		}
+	}
+	ctx = telemetry.ContextFromTraceparent(ctx, tp)
+	ctx, span := otel.Tracer("kafka-consumer").Start(ctx, "kafka.consume "+envelope.EventType)
+	defer span.End()
 
 	tx, err := c.Pool.Begin(ctx)
 	if err != nil {

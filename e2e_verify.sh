@@ -78,6 +78,21 @@ kafka_dup_event_ids() {
   kconsume_all "$1" | grep -o '"event_id":"[^"]*"' \
     | grep -vE '"event_id":"(order-1|inventory-999|poison-pill-1)"' | sort | uniq -d | wc -l | tr -d ' '
 }
+# INVARIANT: every outbox row marked published=true must actually be on its Kafka topic.
+# Event IDs are "<prefix>-<outbox id>" (e.g. outbox row 17 in order-db -> "order-17").
+expect_published_on_topic() { # db event_id_prefix topic
+  local published on_topic missing n
+  published=$(db "$1" "SELECT '$2-' || id FROM outbox WHERE published = true;" | sort -u)
+  on_topic=$(kconsume_all "$3" | grep -o '"event_id":"[^"]*"' | sed -E 's/"event_id":"([^"]*)"/\1/' | sort -u)
+  missing=$(comm -23 <(printf '%s\n' "$published") <(printf '%s\n' "$on_topic") | grep -v '^$')
+  n=$(grep -c . <<<"$missing")
+  if [[ "$n" == "0" ]]; then
+    pass "outbox invariant: every published row in $1 is on $3"
+  else
+    fail "outbox invariant: published rows in $1 missing from $3 (marked sent but never delivered)" "0 missing" "$n missing: $(tr '\n' ' ' <<<"$missing")"
+  fi
+}
+
 total_consumer_lag() {
   docker exec -i kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --all-groups 2>/dev/null \
     | awk '$6 ~ /^[0-9]+$/ { s += $6 } END { print s + 0 }'
@@ -124,6 +139,15 @@ order_is()      { [[ "$(order_status "$1")" == "$2" ]]; }
 last_order_id() { db order-db "SELECT coalesce(max(id),0) FROM orders;"; }
 stock()         { db inventory-db "SELECT available_quantity FROM inventory WHERE product_id = 1;"; }
 stock_is()      { [[ "$(stock)" == "$1" ]]; }
+settle_stock() { # polls until stock is unchanged for 3 consecutive reads (~6s); prints the settled value
+  local prev cur same=0 end=$((SECONDS + 90))
+  prev=$(stock)
+  while (( same < 3 && SECONDS < end )); do
+    sleep 2; cur=$(stock)
+    if [[ "$cur" == "$prev" ]]; then same=$((same + 1)); else same=0; prev=$cur; fi
+  done
+  echo "$prev"
+}
 notif_count()   { db notification-db "SELECT count(*) FROM notifications WHERE order_id = $1;"; }
 notif_ge()      { (( $(notif_count "$1") >= $2 )); }
 range_confirmed() { [[ "$(db order-db "SELECT count(*) FROM orders WHERE id BETWEEN $1 AND $2 AND status = 'CONFIRMED';")" == "$3" ]]; }
@@ -260,6 +284,9 @@ kproduce inventory-events '{"event_id":"inventory-999","event_type":"InventoryRe
 wait_for "order-service stale log" 30 log_has order-service "stale"
 expect_ge "order-service rejected stale event" 1 "$(log_count order-service 'stale')"
 expect_eq "order 1 still CONFIRMED" CONFIRMED "$(order_status 1)"
+# payment-service also consumes inventory-events: a stale event with a NEW event_id must not charge order 1 twice
+sleep 5
+expect_eq "payment-db: order 1 charged exactly once after stale InventoryReserved" 1 "$(db payment-db "SELECT count(*) FROM payments WHERE order_id = 1;")"
 
 expect_prom "duplicate events counted (status=duplicate)" 45 'sum(kafka_events_processed_total{status="duplicate"})' '>=' 1
 
@@ -271,12 +298,14 @@ kproduce inventory-events 'THIS_IS_CORRUPT_RAW_BYTES_NOT_JSON'
 kproduce inventory-events '{"event_id":"poison-pill-1","event_type":"InventoryReserved","payload":"NOT_AN_OBJECT_CAUSES_RETRY_AND_DLQ"}'
 
 wait_for "both poison pills routed to DLQ" 60 log_count_ge order-service "routed poison pill to DLQ" 2
+wait_for "payment-service routed both poison pills" 60 log_count_ge payment-service "routed poison pill to DLQ" 2
+expect_ge "payment-service DLQ routings (Case A + Case B; both services consume inventory-events)" 2 "$(log_count payment-service 'routed poison pill to DLQ')"
 expect_ge "order-service retry warnings" 1 "$(log_count order-service 'retrying message')"
 expect_ge "order-service DLQ routings (Case A + Case B)" 2 "$(log_count order-service 'routed poison pill to DLQ')"
 
 dlq_msgs=$(kconsume_all dead-letter-events)
 echo "$dlq_msgs"
-expect_ge "dead-letter-events topic holds quarantined messages" 2 "$(grep -c . <<<"$dlq_msgs")"
+expect_ge "dead-letter-events holds both poison pills from BOTH consumers (2 x 2)" 4 "$(grep -c . <<<"$dlq_msgs")"
 expect_prom "kafka_dlq_messages_total >= 2" 45 'sum(kafka_dlq_messages_total)' '>=' 2
 
 # ==============================================================================
@@ -313,6 +342,11 @@ expect_2xx "order accepted while Kafka is down (ACID outbox)" "$(post_order 1 1 
 KAFKA_DOWN_ORDER=$(last_order_id)
 echo "  info  order $KAFKA_DOWN_ORDER status while Kafka down: $(order_status "$KAFKA_DOWN_ORDER")"
 
+echo "  info  outbox gauges while Kafka is down (sampled every 5s; format: unpublished / oldest_age_s / publish_failures):"
+for t in 1 2 3 4 5 6; do
+  sleep 5
+  echo "  info    t+$((t * 5))s: $(prom_val 'sum(outbox_unpublished_events_total) or vector(0)') / $(prom_val 'max(outbox_oldest_unpublished_age_seconds) or vector(0)') / $(prom_val 'sum(outbox_publish_failures_total) or vector(0)')"
+done
 expect_prom "outbox backlog >= 1" 45 'sum(outbox_unpublished_events_total)' '>=' 1
 expect_prom "oldest unpublished outbox event > 10s" 60 'max(outbox_oldest_unpublished_age_seconds)' '>' 10
 expect_prom "outbox publish failures recorded" 45 'sum(outbox_publish_failures_total)' '>=' 1
@@ -322,17 +356,35 @@ expect_prom "outbox drained to 0 after Kafka returns" 150 'sum(outbox_unpublishe
 expect_prom "oldest-unpublished age back to ~0" 60 'max(outbox_oldest_unpublished_age_seconds) or vector(0)' '<=' 5
 wait_for "order $KAFKA_DOWN_ORDER CONFIRMED" 90 order_is "$KAFKA_DOWN_ORDER" CONFIRMED
 expect_eq "order created during outage eventually CONFIRMED" CONFIRMED "$(order_status "$KAFKA_DOWN_ORDER")"
+expect_published_on_topic order-db order order-events
+expect_published_on_topic inventory-db inventory inventory-events
+expect_published_on_topic payment-db payment payment-events
+if ! order_is "$KAFKA_DOWN_ORDER" CONFIRMED; then
+  echo "  diag  outbox rows for order $KAFKA_DOWN_ORDER (published=t but order stuck => event marked sent without reaching Kafka):"
+  dbshow order-db "SELECT id, aggregate_key, event_type, published FROM outbox WHERE aggregate_key = '$KAFKA_DOWN_ORDER';"
+  echo "  diag  is order $KAFKA_DOWN_ORDER's event on the order-events topic?"
+  kconsume_all order-events | grep "\"order_id\":$KAFKA_DOWN_ORDER" || echo "  diag  NOT FOUND on topic"
+  echo "  diag  last publisher log lines:"
+  docker compose logs order-service 2>&1 | grep -iE "publish|outbox" | tail -15
+  echo "  diag  inventory-service consumer log lines:"
+  docker compose logs inventory-service 2>&1 | grep -iE "fetch|rebalanc|consumer" | tail -10
+fi
 
 # ==============================================================================
 # 10. RED METRICS LOAD BURST
 # ==============================================================================
 section "10. RED METRICS LOAD BURST"
 bad=0
+burst_urls=("$ORDER_URL/orders?customer_id=1" "$INV_URL/inventory/1" "$NOTIF_URL/notifications/1")
+burst_last=("" "" "")
 for i in {1..50}; do
-  for url in "$ORDER_URL/orders?customer_id=1" "$INV_URL/inventory" "$NOTIF_URL/notifications/1"; do
-    c=$(curl -s -o /dev/null -w '%{http_code}' "$url")
-    [[ "$c" =~ ^2 ]] || bad=$((bad + 1))
+  for idx in 0 1 2; do
+    c=$(curl -s -o /dev/null -w '%{http_code}' "${burst_urls[$idx]}")
+    if [[ ! "$c" =~ ^2 ]]; then bad=$((bad + 1)); burst_last[$idx]=$c; fi
   done
+done
+for idx in 0 1 2; do
+  [[ -n "${burst_last[$idx]}" ]] && echo "  info  GET ${burst_urls[$idx]} returned HTTP ${burst_last[$idx]}"
 done
 expect_eq "150 GET requests: non-2xx responses" 0 "$bad"
 expect_prom "HTTP request rate > 0" 60 'sum(rate(http_requests_total[5m]))' '>' 0
@@ -343,7 +395,7 @@ prom_show 'db_connections'
 # 11. NOTIFICATION SERVICE IDEMPOTENCY: replay a real event_id, expect no new rows
 # ==============================================================================
 section "11. NOTIFICATION IDEMPOTENCY"
-REPLAY_ID=$(db notification-db "SELECT event_id FROM processed_events ORDER BY processed_at ASC LIMIT 1;")
+REPLAY_ID=$(db notification-db "SELECT event_id FROM processed_events ORDER BY process_at ASC LIMIT 1;")
 if [[ -z "$REPLAY_ID" ]]; then
   fail "found a processed event_id to replay" "non-empty" "empty"
 else
@@ -398,6 +450,8 @@ expect_prom_none "payments_processed_total only under payment-service" 'count(pa
 expect_eq "DB: total orders" 9 "$(db order-db "SELECT count(*) FROM orders;")"
 expect_eq "DB: CONFIRMED orders" 7 "$(db order-db "SELECT count(*) FROM orders WHERE status = 'CONFIRMED';")"
 expect_eq "DB: CANCELLED orders" 2 "$(db order-db "SELECT count(*) FROM orders WHERE status = 'CANCELLED';")"
+expect_eq "DB: no order has more than one payment row" 0 "$(db payment-db "SELECT count(*) FROM (SELECT order_id FROM payments GROUP BY order_id HAVING count(*) > 1) t;")"
+dbshow payment-db "SELECT order_id, status, count(*) FROM payments GROUP BY order_id, status ORDER BY order_id;"
 expect_eq "DB: FAILED payments" 1 "$(db payment-db "SELECT count(*) FROM payments WHERE status = 'FAILED';")"
 expect_eq "DB: final stock for product 1" 72 "$(stock)"
 
@@ -407,7 +461,9 @@ expect_eq "DB: final stock for product 1" 72 "$(stock)"
 section "14. ALERT RULES"
 rules_json=$(curl -s "$PROM/api/v1/rules")
 grep -oE '"name":"[^"]+"' <<<"$rules_json" | sort -u
-expect_eq "alert rules loaded from alert_rules.yml" 5 "$(grep -o '"type":"alerting"' <<<"$rules_json" | wc -l | tr -d ' ')"
+rules_loaded=$(grep -o '"type":"alerting"' <<<"$rules_json" | wc -l | tr -d ' ')
+[[ "$rules_loaded" == "0" ]] && echo "  hint  none loaded: check prometheus.yml has rule_files:, alert_rules.yml is mounted in compose, and 'docker compose logs prometheus | grep -i rule'"
+expect_eq "alert rules loaded from alert_rules.yml" 5 "$rules_loaded"
 echo "-- currently active alerts:"; curl -s "$PROM/api/v1/alerts"; echo
 # Uses the built-in ALERTS series so it still passes if the alert already resolved after Path 5
 expect_prom "DLQMessageDetected fired after the poison pills" 90 'max(max_over_time(ALERTS{alertname="DLQMessageDetected",alertstate="firing"}[1h]))' '>=' 1
@@ -488,7 +544,7 @@ expect_4xx "negative price rejected"   '{"customer_id":1,"items":[{"product_id":
 expect_eq "invalid requests created no orders" "$ids_before" "$(last_order_id)"
 
 # Unknown product: API accepts, inventory must reject, order CANCELLED, stock untouched
-stock_b=$(stock)
+stock_b=$(settle_stock)
 expect_2xx "create order for unknown product 9999" "$(post_order 1 9999 1 5.00)"
 UNKNOWN_ORDER=$(last_order_id)
 wait_for "unknown-product order CANCELLED" 60 order_is "$UNKNOWN_ORDER" CANCELLED
@@ -504,7 +560,17 @@ wait_for "boundary order $BOUND_OK CONFIRMED" 60 order_is "$BOUND_OK" CONFIRMED
 wait_for "boundary order $BOUND_FAIL CANCELLED" 60 order_is "$BOUND_FAIL" CANCELLED
 expect_eq "total = 1000.00 is accepted" CONFIRMED "$(order_status "$BOUND_OK")"
 expect_eq "total = 1000.01 is declined" CANCELLED "$(order_status "$BOUND_FAIL")"
+# The declined order's stock release is async (outbox tick up to 5s + consumer), so poll for the exact value
+wait_for "declined order's stock released" 60 stock_is $(( stock_b - 1 ))
 expect_eq "net stock effect of boundary pair = -1 (declined order compensated)" $(( stock_b - 1 )) "$(stock)"
+
+# ==============================================================================
+# 17b. OUTBOX INVARIANT (global, after all chaos)
+# ==============================================================================
+section "17b. OUTBOX INVARIANT"
+expect_published_on_topic order-db order order-events
+expect_published_on_topic inventory-db inventory inventory-events
+expect_published_on_topic payment-db payment payment-events
 
 # ==============================================================================
 # 18. FINAL LOG SWEEP
@@ -514,8 +580,8 @@ section "18. FINAL LOG SWEEP"
 for svc in "${JOBS[@]}"; do
   out=$(docker compose logs "$svc" 2>&1)
   expect_eq "$svc: no panic/fatal in logs" 0 "$(grep -ciE 'panic|fatal' <<<"$out")"
-  echo "  info  $svc: $(grep -ciE 'error|critical' <<<"$out") error/critical lines (review the last few below)"
-  grep -iE 'error|critical' <<<"$out" | tail -3
+  echo "  info  $svc: $(grep -ciE '"level":"(ERROR|FATAL)"' <<<"$out") ERROR-level lines (review the last few below)"
+  grep -iE '"level":"(ERROR|FATAL)"' <<<"$out" | tail -3
 done
 
 # ==============================================================================

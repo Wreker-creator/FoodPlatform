@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/otel"
 )
 
 type Consumer struct {
@@ -158,8 +159,19 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 	slog.Info("Received event message", "Offset", msg.Offset, "key", string(msg.Key))
 	if err := json.Unmarshal(msg.Value, &envelope); err != nil {
 		c.routeToDlq(ctx, msg, fmt.Sprintf("Failed to unmarshal envelope: %v", err))
-		return nil
+		return ErrPoisonPill
 	}
+
+	var tp string
+	for _, h := range msg.Headers {
+		if h.Key == "traceparent" {
+			tp = string(h.Value)
+			break
+		}
+	}
+	ctx = telemetry.ContextFromTraceparent(ctx, tp)
+	ctx, span := otel.Tracer("kafka-consumer").Start(ctx, "kafka.consume "+envelope.EventType)
+	defer span.End()
 
 	tx, err := c.Pool.Begin(ctx)
 	if err != nil {
@@ -245,6 +257,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 				AggregateKey: strconv.Itoa(int(rejectedEvent.OrderId)),
 				EventType:    "InventoryRejected",
 				Payload:      payloadBytes,
+				Traceparent:  telemetry.ExtractTraceparent(ctx),
 			}); err != nil {
 				slog.Error("Failed to insert outbox event", "error: ", err)
 				return err
@@ -276,6 +289,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 			AggregateKey: strconv.Itoa(int(reservedEvent.OrderId)),
 			EventType:    "InventoryReserved",
 			Payload:      payloadBytes,
+			Traceparent:  telemetry.ExtractTraceparent(ctx),
 		}); err != nil {
 			slog.Error("Failed to insert outbox event", "error: ", err)
 			return err

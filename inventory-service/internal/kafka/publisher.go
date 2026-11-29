@@ -4,14 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"time"
+
 	"inventory-service/internal/store"
 	"inventory-service/internal/telemetry"
-	"log/slog"
-
-	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/segmentio/kafka-go"
+	"go.opentelemetry.io/otel"
 )
 
 type Publisher struct {
@@ -27,6 +28,22 @@ func NewPublisher(queries *store.Queries, topic, brokerAddr string, pool *pgxpoo
 			Addr:                   kafka.TCP(brokerAddr),
 			Topic:                  topic,
 			AllowAutoTopicCreation: true,
+
+			// Outbox safety: WriteMessages must only return nil once the broker has
+			// confirmed the message. The zero value (RequireNone) is fire-and-forget,
+			// which let events be marked published=true without ever reaching Kafka.
+			RequiredAcks: kafka.RequireAll,
+			Async:        false, // never let errors surface only in a callback
+
+			// A single outbox row should not wait for the default 1s batch flush.
+			BatchTimeout: 10 * time.Millisecond,
+
+			// Fail fast: if Kafka is down, return the error and let the next 5s tick retry.
+			MaxAttempts: 3,
+
+			// Same aggregate key -> same partition, so per-order ordering survives
+			// if the topic ever gets more than one partition.
+			Balancer: &kafka.Hash{},
 		},
 		Pool: pool,
 	}
@@ -55,8 +72,8 @@ func (p *Publisher) Start(ctx context.Context) {
 				// Query 2: Age of the oldest unpublished event
 				var oldestAgeSeconds float64
 				ageQuery := `
-					SELECT COALESCE(EXTRACT(EPOCH FROM (NOW() - MIN(created_at))), 0) 
-					FROM outbox 
+					SELECT COALESCE(EXTRACT(EPOCH FROM (NOW() - MIN(created_at))), 0)
+					FROM outbox
 					WHERE published = false
 				`
 				err = p.Pool.QueryRow(ctx, ageQuery).Scan(&oldestAgeSeconds)
@@ -72,7 +89,6 @@ func (p *Publisher) Start(ctx context.Context) {
 
 	for {
 		select {
-
 		case <-ctx.Done():
 			slog.Info("Publisher context cancelled, stopping publication loop")
 			return
@@ -81,21 +97,18 @@ func (p *Publisher) Start(ctx context.Context) {
 			p.processBatch(ctx)
 		}
 	}
-
 }
 
 func (p *Publisher) processBatch(ctx context.Context) {
-
-	// begin the transaction, we have added the pool because we are trying to make use of
-	// FOR UPDATE SKIP LOCKED
-
+	// Begin the transaction on the pool so GetUnpublishedEvents can use
+	// FOR UPDATE SKIP LOCKED across multiple replicas.
 	tx, err := p.Pool.Begin(ctx)
 	if err != nil {
-		slog.Error("Failed to begin pool transcation, processBatch, publisher.go, order-service", "Error:", err)
+		slog.Error("Failed to begin pool transaction, processBatch, publisher.go, inventory-service", "error", err)
 		return
 	}
 
-	// ensure rollback the same way we have added for all the other consumers
+	// Always roll back; it is a no-op after a successful commit.
 	defer func() {
 		_ = tx.Rollback(context.Background())
 	}()
@@ -104,44 +117,46 @@ func (p *Publisher) processBatch(ctx context.Context) {
 
 	events, err := qtx.GetUnpublishedEvents(ctx)
 	if err != nil {
-		slog.Error("Failed to fetch unpublished events, publisher.go, order-service", "Error:", err)
+		slog.Error("Failed to fetch unpublished events, publisher.go, inventory-service", "error", err)
 		return
 	}
 
-	// if no events, just commit and exit the batch
+	// No events: commit and exit the batch.
 	if len(events) == 0 {
 		_ = tx.Commit(ctx)
 		return
 	}
 
-	// processing the batch
 	for _, e := range events {
-
 		uniqueEventId := fmt.Sprintf("inventory-%d", e.ID)
 
-		err := p.PublishRaw(ctx, e.AggregateKey, e.EventType, e.Payload, uniqueEventId)
+		// Only a broker-acknowledged write (RequireAll) returns nil here.
+		err := p.PublishRaw(ctx, e.AggregateKey, e.EventType, e.Payload, uniqueEventId, e.Traceparent)
 		if err != nil {
-			slog.Error("Kafka publish failed, halting batch to preserve order", "Error:", err)
+			slog.Error("Kafka publish failed, halting batch to preserve order", "error", err, "event_id", uniqueEventId)
 			telemetry.OutboxPublishFailures.WithLabelValues(p.writer.Topic).Inc()
-			break // stop processing to prevent jumping ahead in queue
+			break // stop here: this row and every later row stay published=false
 		}
 
 		err = qtx.MarkOutboxEventPublished(ctx, e.ID)
 		if err != nil {
-			slog.Error("Failed to mark outbox event as published, halting the entire batch to preserve order", "Error:", err)
+			slog.Error("Failed to mark outbox event as published, halting the entire batch to preserve order", "error", err, "event_id", uniqueEventId)
 			break
 		}
 	}
 
-	// COMMIT
+	// Commit what was marked published. If the commit fails, those events are
+	// re-published on the next tick (at-least-once); consumers de-duplicate by event_id.
 	if err := tx.Commit(ctx); err != nil {
-		slog.Error("Failed to commit transactions to outbox", "Error:", err)
-		// no return here as we have defer rollback declared on top
+		slog.Error("Failed to commit transactions to outbox", "error", err)
 	}
-
 }
 
-func (p *Publisher) PublishRaw(ctx context.Context, key, eventType string, payload []byte, eventId string) error {
+func (p *Publisher) PublishRaw(ctx context.Context, key, eventType string, payload []byte, eventId, traceparent string) error {
+	pubCtx := telemetry.ContextFromTraceparent(ctx, traceparent)
+	pubCtx, span := otel.Tracer("outbox-publisher").Start(pubCtx, "kafka.publish "+eventType)
+	defer span.End()
+
 	envelope := EventEnvelope{
 		EventType: eventType,
 		Payload:   payload,
@@ -150,13 +165,21 @@ func (p *Publisher) PublishRaw(ctx context.Context, key, eventType string, paylo
 
 	envelopeBytes, err := json.Marshal(envelope)
 	if err != nil {
-		slog.Error("Failed to marshal the event envelope in publish raw for order-service", "Error-", err)
+		slog.Error("Failed to marshal the event envelope in PublishRaw", "error", err)
 		return err
 	}
 
-	return p.writer.WriteMessages(ctx, kafka.Message{
-		Key:   []byte(key),
-		Value: envelopeBytes,
-	})
+	var headers []kafka.Header
+	if tp := telemetry.ExtractTraceparent(pubCtx); tp != "" {
+		headers = append(headers, kafka.Header{
+			Key:   "traceparent",
+			Value: []byte(tp),
+		})
+	}
 
+	return p.writer.WriteMessages(pubCtx, kafka.Message{
+		Key:     []byte(key),
+		Value:   envelopeBytes,
+		Headers: headers,
+	})
 }

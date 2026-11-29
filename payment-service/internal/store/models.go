@@ -15,6 +15,7 @@ type Outbox struct {
 	Payload      []byte           `json:"payload"`
 	Published    bool             `json:"published"`
 	CreatedAt    pgtype.Timestamp `json:"created_at"`
+	Traceparent  string           `json:"traceparent"`
 }
 
 type Payment struct {

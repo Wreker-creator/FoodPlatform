@@ -10,7 +10,7 @@ import (
 )
 
 const getUnpublishedEvents = `-- name: GetUnpublishedEvents :many
-SELECT id, aggregate_key, event_type, payload, published, created_at FROM outbox WHERE published = FALSE ORDER BY created_at ASC LIMIT 50 FOR UPDATE SKIP LOCKED
+SELECT id, aggregate_key, event_type, payload, published, created_at, traceparent FROM outbox WHERE published = FALSE ORDER BY created_at ASC LIMIT 50 FOR UPDATE SKIP LOCKED
 `
 
 func (q *Queries) GetUnpublishedEvents(ctx context.Context) ([]Outbox, error) {
@@ -29,6 +29,7 @@ func (q *Queries) GetUnpublishedEvents(ctx context.Context) ([]Outbox, error) {
 			&i.Payload,
 			&i.Published,
 			&i.CreatedAt,
+			&i.Traceparent,
 		); err != nil {
 			return nil, err
 		}
@@ -41,7 +42,7 @@ func (q *Queries) GetUnpublishedEvents(ctx context.Context) ([]Outbox, error) {
 }
 
 const getUnpublishedOutboxEvents = `-- name: GetUnpublishedOutboxEvents :many
-SELECT id, aggregate_key, event_type, payload, published, created_at FROM outbox WHERE published = FALSE ORDER BY created_at ASC
+SELECT id, aggregate_key, event_type, payload, published, created_at, traceparent FROM outbox WHERE published = FALSE ORDER BY created_at ASC
 `
 
 func (q *Queries) GetUnpublishedOutboxEvents(ctx context.Context) ([]Outbox, error) {
@@ -60,6 +61,7 @@ func (q *Queries) GetUnpublishedOutboxEvents(ctx context.Context) ([]Outbox, err
 			&i.Payload,
 			&i.Published,
 			&i.CreatedAt,
+			&i.Traceparent,
 		); err != nil {
 			return nil, err
 		}
@@ -72,19 +74,25 @@ func (q *Queries) GetUnpublishedOutboxEvents(ctx context.Context) ([]Outbox, err
 }
 
 const insertOutboxEvent = `-- name: InsertOutboxEvent :one
-INSERT INTO outbox (aggregate_key, event_type, payload)
-VALUES ($1, $2, $3)
-RETURNING id, aggregate_key, event_type, payload, published, created_at
+INSERT INTO outbox (aggregate_key, event_type, payload, traceparent)
+VALUES ($1, $2, $3, $4)
+RETURNING id, aggregate_key, event_type, payload, published, created_at, traceparent
 `
 
 type InsertOutboxEventParams struct {
 	AggregateKey string `json:"aggregate_key"`
 	EventType    string `json:"event_type"`
 	Payload      []byte `json:"payload"`
+	Traceparent  string `json:"traceparent"`
 }
 
 func (q *Queries) InsertOutboxEvent(ctx context.Context, arg InsertOutboxEventParams) (Outbox, error) {
-	row := q.db.QueryRow(ctx, insertOutboxEvent, arg.AggregateKey, arg.EventType, arg.Payload)
+	row := q.db.QueryRow(ctx, insertOutboxEvent,
+		arg.AggregateKey,
+		arg.EventType,
+		arg.Payload,
+		arg.Traceparent,
+	)
 	var i Outbox
 	err := row.Scan(
 		&i.ID,
@@ -93,6 +101,7 @@ func (q *Queries) InsertOutboxEvent(ctx context.Context, arg InsertOutboxEventPa
 		&i.Payload,
 		&i.Published,
 		&i.CreatedAt,
+		&i.Traceparent,
 	)
 	return i, err
 }
