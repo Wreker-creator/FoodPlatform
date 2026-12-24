@@ -9,12 +9,17 @@ A distributed, event-driven microservices food ordering platform built with **Go
 ```mermaid
 flowchart TD
     Client([HTTP Client]) -->|POST /orders| Order[order-service :8080]
-    Order -->|order-events| Inventory[inventory-service :8081]
-    Order -->|order-events| Notification[notification-service :8084]
-    Inventory -->|inventory-events| Payment[payment-service :8082]
-    Inventory -.->|InventoryRejected| Order
-    Payment -->|payment-events| Order
-    Order -.->|OrderCancelled / ReleaseInventory| Inventory
+
+    Order -->|OrderCreated, OrderCancelled| OE[[order-events]]
+    OE --> Inventory[inventory-service :8081]
+    OE --> Notification[notification-service :8084]
+
+    Inventory -->|InventoryReserved, InventoryRejected| IE[[inventory-events]]
+    IE -->|reserved| Payment[payment-service :8082]
+    IE -->|rejected| Order
+
+    Payment -->|PaymentSucceeded, PaymentFailed| PE[[payment-events]]
+    PE --> Order
 ```
 
 ### Services & Responsibilities
