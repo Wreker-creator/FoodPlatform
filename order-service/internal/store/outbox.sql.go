@@ -42,7 +42,7 @@ func (q *Queries) GetUnpublishedEvents(ctx context.Context) ([]Outbox, error) {
 }
 
 const getUnpublishedOutboxEvents = `-- name: GetUnpublishedOutboxEvents :many
-SELECT id, aggregate_key, event_type, payload, published, created_at, traceparent FROM outbox WHERE published = FALSE ORDER BY created_at ASC
+SELECT id, aggregate_key, event_type, payload, published, created_at, traceparent FROM outbox WHERE published = FALSE ORDER BY created_at ASC, id ASC
 `
 
 func (q *Queries) GetUnpublishedOutboxEvents(ctx context.Context) ([]Outbox, error) {

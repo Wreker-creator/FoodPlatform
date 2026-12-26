@@ -192,13 +192,13 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 	} else {
 		rowsAffected, err := qtx.InsertProcessedEvent(ctx, envelope.EventID)
 		if err != nil {
-			slog.Error("Failed top insert processed event", "Error:", err)
+			slog.Error("Failed to insert processed event", "Error:", err)
 			return err
 		}
 
 		if rowsAffected == 0 {
 			slog.Info("idempotency check: event already processed, skipping", "event_id", envelope.EventID)
-			return ErrDuplicateEvent // <-- CHANGED: Return our sentinel error instead of nil
+			return ErrDuplicateEvent
 		}
 	}
 
