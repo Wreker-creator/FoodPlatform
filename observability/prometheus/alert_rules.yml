@@ -1,0 +1,64 @@
+groups:
+  - name: food_platform_alerts
+    interval: 5s
+    rules:
+      # 1. Outbox oldest unpublished event > 30s for 10s
+      - alert: OutboxStuck
+        expr: max by (topic) (outbox_oldest_unpublished_age_seconds) > 30
+        for: 10s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Outbox backlog stuck on topic {{ $labels.topic }}"
+          description: "The oldest unpublished event for {{ $labels.topic }} is {{ $value }}s old (threshold: 30s)."
+
+      # 2. Any new poison pill routed to DLQ
+      # The `or (... unless ... offset 5m)` clause handles the Prometheus CounterVec
+      # creation trap where a brand-new series jumping straight from absent -> 2
+      # within a single scrape makes `increase()[5m]` evaluate to 0.
+      - alert: DLQMessageDetected
+        expr: |
+          increase(kafka_dlq_messages_total[5m]) > 0
+          or
+          (kafka_dlq_messages_total > 0 unless kafka_dlq_messages_total offset 5m)
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Poison pill routed to DLQ from {{ $labels.topic }}"
+          description: "New message(s) failed processing and entered dead-letter-events on topic {{ $labels.topic }}."
+
+      # 3. Rising consumer group lag
+      - alert: KafkaConsumerLagHigh
+        expr: sum by (group, topic) (kafka_consumer_lag) > 50
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Consumer group {{ $labels.group }} is falling behind"
+          description: "Lag on topic {{ $labels.topic }} for group {{ $labels.group }} is {{ $value }} messages."
+
+      # 4. High HTTP 5xx error ratio (> 5%)
+      - alert: HighHTTP5xxErrorRate
+        expr: |
+          (
+            sum by (job) (rate(http_requests_total{status=~"5.."}[1m]))
+            /
+            clamp_min(sum by (job) (rate(http_requests_total[1m])), 1)
+          ) > 0.05
+        for: 15s
+        labels:
+          severity: critical
+        annotations:
+          summary: "High HTTP 5xx rate on {{ $labels.job }}"
+          description: "More than 5% of HTTP requests on {{ $labels.job }} are returning 5xx."
+
+      # 5. Service instance unreachable
+      - alert: ServiceInstanceDown
+        expr: up == 0
+        for: 10s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Service instance {{ $labels.instance }} ({{ $labels.job }}) is down"
+          description: "Prometheus cannot scrape {{ $labels.job }} at {{ $labels.instance }}."

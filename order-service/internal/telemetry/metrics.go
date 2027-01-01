@@ -11,6 +11,12 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
 
+// NewCounterVec
+// NewHistogramVec
+// NewGauge
+// NewGaugeVec
+// NewCounter
+
 var (
 	httpRequestsTotal = promauto.NewCounterVec(
 		prometheus.CounterOpts{

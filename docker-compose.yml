@@ -24,6 +24,7 @@ services:
     container_name: payment-service
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@payment-db:5432/${PAYMENT_DB}?sslmode=disable
+      OTEL_EXPORTER_OTLP_ENDPOINT: jaeger:4317
     ports:
       - "8082:8082"
     depends_on:
@@ -58,6 +59,7 @@ services:
     # container_name: order-service
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@order-db:5432/${ORDER_DB}?sslmode=disable
+      OTEL_EXPORTER_OTLP_ENDPOINT: jaeger:4317
     ports:
       - "9080-9082:8080"
     depends_on:
@@ -92,6 +94,7 @@ services:
     container_name: inventory-service
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@inventory-db:5432/${INVENTORY_DB}?sslmode=disable
+      OTEL_EXPORTER_OTLP_ENDPOINT: jaeger:4317
     ports:
       - "8081:8081"
     depends_on:
@@ -126,6 +129,7 @@ services:
     container_name: notification-service
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@notification-db:5432/${NOTIFICATION_DB}?sslmode=disable
+      OTEL_EXPORTER_OTLP_ENDPOINT: jaeger:4317
     ports:
       - "8084:8084"
     depends_on:
@@ -183,6 +187,7 @@ services:
       - "9090:9090"
     volumes:
       - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+      - ./observability/prometheus/alert_rules.yml:/etc/prometheus/alert_rules.yml
 
   grafana:
     image: grafana/grafana:latest
@@ -198,6 +203,15 @@ services:
       - ./observability/grafana/dashboards:/var/lib/grafana/dashboards
     depends_on:
       - prometheus
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.60
+    container_name: jaeger
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+    ports:
+      - "16686:16686" # Jaeger UI
+      - "4317:4317"   # OTLP gRPC receiver
 
 volumes:
   pgdata:

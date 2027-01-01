@@ -55,6 +55,11 @@ func (h *OrderHandler) CreateOrder(c *gin.Context) {
 
 	totalAmount := 0.0
 	for _, item := range req.Items {
+		if item.Quantity <= 0 || item.UnitPrice <= 0 {
+			slog.Warn("rejected order item", "product_id", item.ProductID, "quantity", item.Quantity, "unit_price", item.UnitPrice)
+			c.JSON(http.StatusBadRequest, gin.H{"error": "quantity and unit_price must be greater than 0"})
+			return
+		}
 		totalAmount += float64(item.Quantity) * item.UnitPrice
 	}
 
@@ -147,6 +152,7 @@ func (h *OrderHandler) CreateOrder(c *gin.Context) {
 		AggregateKey: strconv.Itoa(int(createdOrder.ID)),
 		EventType:    "OrderCreated",
 		Payload:      payloadBytes,
+		Traceparent:  telemetry.ExtractTraceparent(ctx),
 	}); err != nil {
 		slog.Error("failed to insert outbox event", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"Error": "failed to record order event"})
