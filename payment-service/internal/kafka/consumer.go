@@ -96,7 +96,7 @@ func (c *Consumer) Start(ctx context.Context) {
 
 			// 1st place: Break out of retry loop on nil OR duplicate event
 			if processErr == nil || errors.Is(processErr, ErrDuplicateEvent) || errors.Is(processErr, ErrPoisonPill) {
-				slog.Info("Found", "error:", processErr)
+				slog.Info("Found", "error", processErr)
 				break
 			}
 
@@ -182,7 +182,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 	} else {
 		rowsAffected, err := qtx.InsertProcessedEvent(ctx, envelope.EventID)
 		if err != nil {
-			slog.Error("Failed top insert processed event", "Error:", err)
+			slog.Error("Failed top insert processed event", "error", err)
 			return err
 		}
 
@@ -255,12 +255,12 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 				EventType:    "PaymentFailed",
 				Payload:      payloadBytes,
 			}); err != nil {
-				slog.Error("Failed to insert payment Failed outbox event", "error: ", err)
+				slog.Error("Failed to insert payment Failed outbox event", "error ", err)
 				return err
 			}
 
 			if err := tx.Commit(ctx); err != nil {
-				slog.Error("Failed to commit payment failed transaction", "Error:", err)
+				slog.Error("Failed to commit payment failed transaction", "error", err)
 				return err
 			}
 
@@ -294,12 +294,12 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 			EventType:    "PaymentSucceeded",
 			Payload:      payloadBytes,
 		}); err != nil {
-			slog.Error("Failed to insert payment succeeded outbox event", "error: ", err)
+			slog.Error("Failed to insert payment succeeded outbox event", "error ", err)
 			return err
 		}
 
 		if err := tx.Commit(ctx); err != nil {
-			slog.Error("Failed to commit payment succeeded transaction", "Error:", err)
+			slog.Error("Failed to commit payment succeeded transaction", "error", err)
 			return err
 		}
 

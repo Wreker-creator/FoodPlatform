@@ -118,28 +118,42 @@ func (c *Consumer) Start(ctx context.Context) {
 
 		// --- FIXED: Cleanly branch across PoisonPill, Exhausted Retries, Duplicate, and OK ---
 		switch {
-		case errors.Is(processErr, ErrPoisonPill):
-			// Already routed to DLQ inside Read(); just record the "dlq" status metric
-			telemetry.EventsProcessedTotal.WithLabelValues(topic, eventType, "dlq").Inc()
-
-		case processErr != nil && !errors.Is(processErr, ErrDuplicateEvent):
-			slog.Error("CRITICAL: notification message processing failed after max retries; skipping and committing offset",
-				"topic", msg.Topic,
-				"offset", msg.Offset,
-				"key", string(msg.Key),
-				"error", processErr,
-			)
-			c.routeToDlq(ctx, msg, fmt.Sprintf("Exhausted %d retries: %v", maxRetries, processErr))
-			telemetry.EventsProcessedTotal.WithLabelValues(topic, eventType, "dlq").Inc()
+		case processErr == nil:
+			telemetry.EventsProcessedTotal.WithLabelValues(topic, eventType, "ok").Inc()
 
 		case errors.Is(processErr, ErrDuplicateEvent):
 			telemetry.EventsProcessedTotal.WithLabelValues(topic, eventType, "duplicate").Inc()
 
 		default:
-			telemetry.EventsProcessedTotal.WithLabelValues(topic, eventType, "ok").Inc()
+			// Covers both ErrPoisonPill and exhausted retries in one DLQ-safe path
+			reason := fmt.Sprintf("Exhausted %d retries: %v", maxRetries, processErr)
+			if errors.Is(processErr, ErrPoisonPill) {
+				reason = processErr.Error()
+			}
+
+			slog.Error("CRITICAL: routing notification message to DLQ",
+				"topic", msg.Topic,
+				"offset", msg.Offset,
+				"key", string(msg.Key),
+				"reason", reason,
+			)
+
+			// Block until DLQ write succeeds or shutdown — never commit past a failed DLQ write
+			for {
+				if err := c.routeToDlq(ctx, msg, reason); err == nil {
+					break
+				}
+				select {
+				case <-time.After(1 * time.Second):
+				case <-ctx.Done():
+					slog.Info("context cancelled while retrying DLQ write, exiting without committing")
+					return
+				}
+			}
+			telemetry.EventsProcessedTotal.WithLabelValues(topic, eventType, "dlq").Inc()
 		}
 
-		// 3. Commit offset
+		// 3. Commit offset (only reached if ok, duplicate, or safely written to DLQ)
 		commitCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := c.reader.CommitMessages(commitCtx, msg); err != nil {
 			slog.Error("failed to commit notification offset", "topic", msg.Topic, "offset", msg.Offset, "error", err)
@@ -153,9 +167,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 	slog.Info("received event message", "offset", msg.Offset, "key", string(msg.Key))
 
 	if err := json.Unmarshal(msg.Value, &envelope); err != nil {
-		c.routeToDlq(ctx, msg, fmt.Sprintf("Failed to unmarshal event envelope: %v", err))
-		// --- FIXED: Return ErrPoisonPill instead of nil so metrics don't count this as "ok" ---
-		return ErrPoisonPill
+		return fmt.Errorf("%w: unmarshal envelope: %v", ErrPoisonPill, err)
 	}
 
 	if envelope.EventType != "OrderConfirmed" && envelope.EventType != "OrderCancelled" {
@@ -164,7 +176,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 
 	tx, err := c.Pool.Begin(ctx)
 	if err != nil {
-		slog.Error("Failed to beign transactions", "error:", err)
+		slog.Error("Failed to begin transactions", "error", err)
 		return err
 	}
 
@@ -175,11 +187,10 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 
 	// idempotency check
 	if envelope.EventID == "" {
-		slog.Warn("Event missing eventId, cannot gurantee idempotency", "offset", msg.Offset)
 	} else {
 		rowsAffected, err := qtx.InsertProcessedEvent(ctx, envelope.EventID)
 		if err != nil {
-			slog.Error("Failed to insert processed event", "error:", err)
+			slog.Error("Failed to insert processed event", "error", err)
 			return err
 		}
 
@@ -187,7 +198,6 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 			slog.Info("Idempotency check: event already processed, skipping", "event_id", envelope.EventID)
 			return ErrDuplicateEvent
 		}
-
 	}
 
 	switch envelope.EventType {
@@ -195,21 +205,20 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 		var event OrderConfirmedEvent
 		if err := json.Unmarshal(envelope.Payload, &event); err != nil {
 			slog.Error("Failed to unmarshal OrderConfirmedEvent", "error", err)
-			return err
+			return fmt.Errorf("%w: unmarshal OrderConfirmedEvent: %v", ErrPoisonPill, err)
 		}
 
 		_, err := qtx.CreateNotification(ctx, store.CreateNotificationParams{
 			OrderID: event.OrderId,
 			Message: "Order Confirmed, on it's way to you",
 		})
-
 		if err != nil {
 			slog.Error("Failed to create notification for OrderConfirmed", "error", err)
 			return err
 		}
 
 		if err := tx.Commit(ctx); err != nil {
-			slog.Error("Failed to commit notification for order confirmation", "Error:", err)
+			slog.Error("Failed to commit notification for order confirmation", "error", err)
 			return err
 		}
 
@@ -218,9 +227,8 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 	case "OrderCancelled":
 		var event OrderCancelledEvent
 		if err := json.Unmarshal(envelope.Payload, &event); err != nil {
-			// --- FIXED: Corrected log message from OrderConfirmedEvent to OrderCancelledEvent ---
 			slog.Error("Failed to unmarshal OrderCancelledEvent", "error", err)
-			return err
+			return fmt.Errorf("%w: unmarshal OrderCancelledEvent: %v", ErrPoisonPill, err)
 		}
 
 		orderCancelledReason := "Your order got cancelled due to " + event.Reason
@@ -229,14 +237,13 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 			OrderID: event.OrderId,
 			Message: orderCancelledReason,
 		})
-
 		if err != nil {
 			slog.Error("Failed to create notification for OrderCancelled", "error", err)
 			return err
 		}
 
 		if err := tx.Commit(ctx); err != nil {
-			slog.Error("Failed to commit notification for order cancelled", "Error:", err)
+			slog.Error("Failed to commit notification for order cancelled", "error", err)
 			return err
 		}
 
@@ -246,7 +253,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 	return nil
 }
 
-func (c *Consumer) routeToDlq(ctx context.Context, msg kafka.Message, reason string) {
+func (c *Consumer) routeToDlq(ctx context.Context, msg kafka.Message, reason string) error {
 	dlqPayload := DLQMessage{
 		OriginalTopic: msg.Topic,
 		OriginalKey:   string(msg.Key),
@@ -264,10 +271,12 @@ func (c *Consumer) routeToDlq(ctx context.Context, msg kafka.Message, reason str
 
 	if err != nil {
 		slog.Error("CRITICAL: failed to write to DLQ", "error", err)
+		return err
 	} else {
 		// Increment DLQMessagesTotal right where the DLQ write succeeds so both
 		// corrupt JSON envelopes and exhausted retries are counted once.
 		telemetry.DLQMessagesTotal.WithLabelValues(msg.Topic).Inc()
 		slog.Info("routed poison pill to DLQ", "key", string(msg.Key), "reason", reason)
 	}
+	return nil
 }

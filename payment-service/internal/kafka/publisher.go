@@ -88,7 +88,7 @@ func (p *Publisher) processBatch(ctx context.Context) {
 
 	tx, err := p.Pool.Begin(ctx)
 	if err != nil {
-		slog.Error("Failed to begin pool transcation, processBatch, publisher.go, order-service", "Error:", err)
+		slog.Error("Failed to begin pool transcation, processBatch, publisher.go, order-service", "error", err)
 		return
 	}
 
@@ -101,7 +101,7 @@ func (p *Publisher) processBatch(ctx context.Context) {
 
 	events, err := qtx.GetUnpublishedEvents(ctx)
 	if err != nil {
-		slog.Error("Failed to fetch unpublished events, publisher.go, order-service", "Error:", err)
+		slog.Error("Failed to fetch unpublished events, publisher.go, order-service", "error", err)
 		return
 	}
 
@@ -118,21 +118,21 @@ func (p *Publisher) processBatch(ctx context.Context) {
 
 		err := p.PublishRaw(ctx, e.AggregateKey, e.EventType, e.Payload, uniqueId)
 		if err != nil {
-			slog.Error("Kafka publish failed, halting batch to preserve order", "Error:", err)
+			slog.Error("Kafka publish failed, halting batch to preserve order", "error", err)
 			telemetry.OutboxPublishFailures.WithLabelValues(p.writer.Topic).Inc()
 			break // stop processing to prevent jumping ahead in queue
 		}
 
 		err = qtx.MarkOutboxEventPublished(ctx, e.ID)
 		if err != nil {
-			slog.Error("Failed to mark outbox event as published, halting the entire batch to preserve order", "Error:", err)
+			slog.Error("Failed to mark outbox event as published, halting the entire batch to preserve order", "error", err)
 			break
 		}
 	}
 
 	// COMMIT
 	if err := tx.Commit(ctx); err != nil {
-		slog.Error("Failed to commit transactions to outbox", "Error:", err)
+		slog.Error("Failed to commit transactions to outbox", "error", err)
 		// no return here as we have defer rollback declared on top
 	}
 

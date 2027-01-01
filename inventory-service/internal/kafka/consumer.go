@@ -94,7 +94,7 @@ func (c *Consumer) Start(ctx context.Context) {
 
 			// --- FIXED: Break immediately on success, duplicate, OR unmarshal poison pill ---
 			if processErr == nil || errors.Is(processErr, ErrDuplicateEvent) || errors.Is(processErr, ErrPoisonPill) {
-				slog.Info("Found ", "error:", processErr)
+				slog.Info("Found ", "error", processErr)
 				break
 			}
 
@@ -179,7 +179,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 	} else {
 		rowsAffected, err := qtx.InsertProcessedEvent(ctx, envelope.EventID)
 		if err != nil {
-			slog.Error("Failed top insert processed event", "Error:", err)
+			slog.Error("Failed to insert processed event", "error", err)
 			return err
 		}
 
@@ -196,7 +196,6 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 		if err := json.Unmarshal(envelope.Payload, &event); err != nil {
 			return err
 		}
-		// ... existing decrement/reject logic, unchanged ...
 
 		decremented := make([]OrderItemEvent, 0, len(event.Items))
 		rejected := false
@@ -246,7 +245,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 				EventType:    "InventoryRejected",
 				Payload:      payloadBytes,
 			}); err != nil {
-				slog.Error("Failed to insert outbox event", "error: ", err)
+				slog.Error("Failed to insert outbox event", "error ", err)
 				return err
 			}
 
@@ -277,12 +276,12 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 			EventType:    "InventoryReserved",
 			Payload:      payloadBytes,
 		}); err != nil {
-			slog.Error("Failed to insert outbox event", "error: ", err)
+			slog.Error("Failed to insert outbox event", "error ", err)
 			return err
 		}
 
 		if err := tx.Commit(ctx); err != nil {
-			slog.Error("Failed to commit inventory reserved transaction", "Error:", err)
+			slog.Error("Failed to commit inventory reserved transaction", "error", err)
 			return err
 		}
 
@@ -311,7 +310,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 		}
 
 		if err := tx.Commit(ctx); err != nil {
-			slog.Error("Failed to commit inventory release transaction", "Error:", err)
+			slog.Error("Failed to commit inventory release transaction", "error", err)
 			return err
 		}
 

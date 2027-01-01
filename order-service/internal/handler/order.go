@@ -42,7 +42,7 @@ func (h *OrderHandler) CreateOrder(c *gin.Context) {
 
 	var req CreateOrderRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		slog.Error("Failed to bind json : CreateOrder", "error: ", err)
+		slog.Error("Failed to bind json : CreateOrder", "error", err)
 		c.JSON(http.StatusBadRequest, gin.H{"Error": err.Error()})
 		return
 	}
@@ -60,7 +60,7 @@ func (h *OrderHandler) CreateOrder(c *gin.Context) {
 
 	totalAmountNumeric, err := toNumeric(totalAmount)
 	if err != nil {
-		slog.Error("Failed to convert total amount to numeric", "error: ", err)
+		slog.Error("Failed to convert total amount to numeric", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"Error": "Failed to convert total amount to numeric"})
 		return
 	}
@@ -178,7 +178,7 @@ func (h *OrderHandler) GetOrdersById(c *gin.Context) {
 	var id = c.Param("id")
 	idInt, err := strconv.ParseInt(id, 10, 32)
 	if err != nil {
-		slog.Error("Unable to convert integer to string for id", "error:", err)
+		slog.Error("Unable to convert integer to string for id", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"Error": "Unable to convert integer to string for id"})
 		return
 	}
@@ -189,12 +189,12 @@ func (h *OrderHandler) GetOrdersById(c *gin.Context) {
 	if err != nil {
 
 		if errors.Is(err, pgx.ErrNoRows) {
-			slog.Error("no Such order found", "error:", pgx.ErrNoRows)
+			slog.Error("no Such order found", "error", pgx.ErrNoRows)
 			c.JSON(http.StatusNotFound, gin.H{"Error": "no such order found"})
 			return
 		}
 
-		slog.Error("failed to get orders by ID", "error:", err)
+		slog.Error("failed to get orders by ID", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"Error": "Failed to execute get orders by ID"})
 		return
 	}

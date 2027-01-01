@@ -165,7 +165,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 
 	tx, err := c.Pool.Begin(ctx)
 	if err != nil {
-		slog.Error("Failed to begin transactions", "error: ", err)
+		slog.Error("Failed to begin transactions", "error", err)
 		return err
 	}
 
@@ -180,7 +180,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 	} else {
 		rowsAffected, err := qtx.InsertProcessedEvent(ctx, envelope.EventID)
 		if err != nil {
-			slog.Error("Failed top insert processed event", "Error:", err)
+			slog.Error("Failed top insert processed event", "error", err)
 			return err
 		}
 
@@ -216,7 +216,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 		}
 
 		if err = tx.Commit(ctx); err != nil {
-			slog.Error("Failed to commit awaiting payment transaction", "Error:", err)
+			slog.Error("Failed to commit awaiting payment transaction", "error", err)
 			return err
 		}
 
@@ -253,7 +253,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 
 		payloadBytes, err := json.Marshal(cancelledEvent)
 		if err != nil {
-			slog.Error("Failed to marshal the event", "Error:", err)
+			slog.Error("Failed to marshal the event", "error", err)
 			return err
 		}
 
@@ -269,7 +269,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 		}
 
 		if err := tx.Commit(ctx); err != nil {
-			slog.Error("Failed to commit order cancelled transaction", "Error:", err)
+			slog.Error("Failed to commit order cancelled transaction", "error", err)
 			return err
 		}
 
@@ -302,7 +302,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 
 		order, err := qtx.GetOrderByID(ctx, event.OrderId)
 		if err != nil {
-			slog.Error("Failed to get order by id", "error:", err)
+			slog.Error("Failed to get order by id", "error", err)
 			return err
 		}
 
@@ -313,7 +313,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 
 		payloadBytes, err := json.Marshal(orderConfirmedEvent)
 		if err != nil {
-			slog.Error("Failed to marshal orderConfirmedEvent", "error: ", err)
+			slog.Error("Failed to marshal orderConfirmedEvent", "error", err)
 			return err
 		}
 
@@ -329,7 +329,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 		}
 
 		if err := tx.Commit(ctx); err != nil {
-			slog.Error("Failed to commit order confirmed transaction ", "error: ", err)
+			slog.Error("Failed to commit order confirmed transaction ", "error", err)
 			return err
 		}
 
@@ -383,7 +383,7 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 
 		payloadBytes, err := json.Marshal(cancelledEvent)
 		if err != nil {
-			slog.Error("Failed to marshal order cancelled event", "error: ", err)
+			slog.Error("Failed to marshal order cancelled event", "error", err)
 			return err
 		}
 
@@ -394,12 +394,12 @@ func (c *Consumer) Read(ctx context.Context, msg kafka.Message) error {
 		})
 
 		if err != nil {
-			slog.Error("Failed to insert outbox event", "error: ", err)
+			slog.Error("Failed to insert outbox event", "error", err)
 			return err
 		}
 
 		if err := tx.Commit(ctx); err != nil {
-			slog.Error("Failed to commit order cancelled transaction", "error: ", err)
+			slog.Error("Failed to commit order cancelled transaction", "error", err)
 			return err
 		}
 

@@ -28,7 +28,7 @@ func (h *PaymentHandler) GetPaymentByID(c *gin.Context) {
 	var id = c.Param("id")
 	idInt, err := strconv.Atoi(id)
 	if err != nil {
-		slog.Error("Unable to convert integer to string for id", "error:", err)
+		slog.Error("Unable to convert integer to string for id", "error", err)
 		c.JSON(http.StatusBadRequest, gin.H{"Error": "Unable to convert integer to string for id"})
 		return
 	}
@@ -39,12 +39,12 @@ func (h *PaymentHandler) GetPaymentByID(c *gin.Context) {
 	if err != nil {
 
 		if errors.Is(err, pgx.ErrNoRows) {
-			slog.Error("no Such payment found", "error:", pgx.ErrNoRows)
+			slog.Error("no Such payment found", "error", pgx.ErrNoRows)
 			c.JSON(http.StatusNotFound, gin.H{"Error": "no such payment found"})
 			return
 		}
 
-		slog.Error("Error occurred while fetching payment", "error:", err)
+		slog.Error("Error occurred while fetching payment", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"Error": "Error occurred while fetching payment"})
 		return
 	}
@@ -62,7 +62,7 @@ func (h *PaymentHandler) GetPaymentsByOrder(c *gin.Context) {
 	var orderId = c.Query("order_id")
 	orderIdInt, err := strconv.Atoi(orderId)
 	if err != nil {
-		slog.Error("Unable to convert integer to string for order_id", "error:", err)
+		slog.Error("Unable to convert integer to string for order_id", "error", err)
 		c.JSON(http.StatusBadRequest, gin.H{"Error": "Unable to convert integer to string for order_id"})
 		return
 	}
@@ -71,7 +71,7 @@ func (h *PaymentHandler) GetPaymentsByOrder(c *gin.Context) {
 
 	payments, err := h.Queries.GetPaymentsByOrderID(ctx, int32(orderIdInt))
 	if err != nil {
-		slog.Error("Failed to get payments history", "Errors:", err)
+		slog.Error("Failed to get payments history", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"Error": "Failed to get payments history"})
 		return
 	}

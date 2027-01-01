@@ -28,7 +28,7 @@ func (h *InventoryHandler) CreateInventory(c *gin.Context) {
 
 	var req CreateInventoryRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		slog.Error("Failed to bind json : CreateInventory", "error: ", err)
+		slog.Error("Failed to bind json : CreateInventory", "error", err)
 		c.JSON(http.StatusBadRequest, gin.H{"Error": err.Error()})
 		return
 	}
@@ -47,7 +47,7 @@ func (h *InventoryHandler) CreateInventory(c *gin.Context) {
 	})
 
 	if err != nil {
-		slog.Error("Failed to create inventory", "error: ", err)
+		slog.Error("Failed to create inventory", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"Error": "Failed to create inventory"})
 		return
 	}
@@ -63,7 +63,7 @@ func (h *InventoryHandler) GetInventoryByProductId(c *gin.Context) {
 	var id = c.Param("id")
 	idInt, err := strconv.ParseInt(id, 10, 32)
 	if err != nil {
-		slog.Error("Unable to convert integer to string for id", "error:", err)
+		slog.Error("Unable to convert integer to string for id", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"Error": "Unable to convert integer to string for id"})
 		return
 	}
@@ -74,12 +74,12 @@ func (h *InventoryHandler) GetInventoryByProductId(c *gin.Context) {
 	if err != nil {
 
 		if errors.Is(err, pgx.ErrNoRows) {
-			slog.Error("no Such inventory found", "error:", pgx.ErrNoRows)
+			slog.Error("no Such inventory found", "error", pgx.ErrNoRows)
 			c.JSON(http.StatusNotFound, gin.H{"Error": "no such inventory found"})
 			return
 		}
 
-		slog.Error("failed to get inventory by ID", "error:", err)
+		slog.Error("failed to get inventory by ID", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"Error": "Failed to execute get inventory by ID"})
 		return
 	}
@@ -94,7 +94,7 @@ func (h *InventoryHandler) IncrementInventory(c *gin.Context) {
 
 	var req CreateInventoryRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		slog.Error("Failed to bind json : CreateInventory", "error: ", err)
+		slog.Error("Failed to bind json : CreateInventory", "error", err)
 		c.JSON(http.StatusBadRequest, gin.H{"Error": err.Error()})
 		return
 	}
@@ -107,7 +107,7 @@ func (h *InventoryHandler) IncrementInventory(c *gin.Context) {
 	})
 
 	if err != nil {
-		slog.Error("Failed to increment inventory", "error: ", err)
+		slog.Error("Failed to increment inventory", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"Error": "Failed to increment inventory"})
 		return
 	}
@@ -122,7 +122,7 @@ func (h *InventoryHandler) DecrementInventory(c *gin.Context) {
 
 	var req CreateInventoryRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		slog.Error("Failed to bind json : CreateInventory", "error: ", err)
+		slog.Error("Failed to bind json : CreateInventory", "error", err)
 		c.JSON(http.StatusBadRequest, gin.H{"Error": err.Error()})
 		return
 	}

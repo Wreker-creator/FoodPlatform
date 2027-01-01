@@ -26,7 +26,7 @@ func (h *NotificationsHandler) GetNotificationsById(c *gin.Context) {
 	var id = c.Param("id")
 	idInt, err := strconv.Atoi(id)
 	if err != nil {
-		slog.Error("Unable to convert integer to string for order_id", "error:", err)
+		slog.Error("Unable to convert integer to string for order_id", "error", err)
 		c.JSON(http.StatusBadRequest, gin.H{"Error": "Unable to convert integer to string for order_id"})
 		return
 	}
@@ -42,7 +42,7 @@ func (h *NotificationsHandler) GetNotificationsById(c *gin.Context) {
 			return
 		}
 
-		slog.Error("Error occurred while fetching notifications", "error:", err)
+		slog.Error("Error occurred while fetching notifications", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"Error": "Error occurred while fetching notifications"})
 		return
 

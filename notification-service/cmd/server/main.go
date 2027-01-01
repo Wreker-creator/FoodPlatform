@@ -98,7 +98,7 @@ func main() {
 	defer cancel()
 
 	if err := srv.Shutdown(shutdotwnCtx); err != nil {
-		slog.Error("Server forced to shutdown", "error:", err)
+		slog.Error("Server forced to shutdown", "error", err)
 	}
 
 	slog.Info("All Background workers and HTTP server stooped cleanly")
